@@ -29,11 +29,14 @@ import {
 import {
   compteServiceParDefaut,
   compteServicePour,
+  consommerActivation,
   ecrireLignes,
   modeTestLocal,
   testerClasseur,
   traiterValidation,
+  verifierActivation,
 } from "./sheets.js";
+import { ActivationErreur } from "../server/activation-core.js";
 
 const EN_TETE_JETON = "x-rhconnect-installation";
 const LIMITE = 20;
@@ -162,16 +165,19 @@ async function routeTestSheets(request, env) {
   const jeton = String(request.headers.get(EN_TETE_JETON) || "").trim();
   if (!jetonValide(jeton)) return json({ erreur: "jeton_installation_invalide" }, 400);
 
-  const parametres = parametresClasseurValides(await lireCorps(request));
+  const corps = await lireCorps(request);
+  const parametres = parametresClasseurValides(corps);
   if (!parametres) return json({ erreur: "parametres_sheets_invalides" }, 400);
 
   try {
     const resultat = await testerClasseur(env, parametres);
-    await configurerInstallation(env, jeton, {
-      ...parametres,
-      /* Sans écriture réelle, on ne peut pas dater une connexion Google. */
-      prouverConnexion: !modeTestLocal(env),
-    });
+    if (corps?.enregistrer !== false) {
+      await configurerInstallation(env, jeton, {
+        ...parametres,
+        /* Sans écriture réelle, on ne peut pas dater une connexion Google. */
+        prouverConnexion: !modeTestLocal(env),
+      });
+    }
     return json(resultat);
   } catch (erreur) {
     await journaliser(
@@ -242,6 +248,7 @@ async function routePointages(request, env) {
     const heureLocale = /^\d{2}:\d{2}$/.test(String(pointage?.heure_locale || ""))
       ? pointage.heure_locale
       : horodatage.slice(11, 16);
+    const posteMode = pointage?.poste_mode === "flexible" ? "flexible" : "standard";
     const retard = Number(pointage?.retard_minutes);
     if (
       (pointage?.matricule !== undefined &&
@@ -250,7 +257,10 @@ async function routePointages(request, env) {
         (typeof pointage.employe !== "string" || pointage.employe.length > 200)) ||
       (pointage?.poste !== undefined &&
         (typeof pointage.poste !== "string" || pointage.poste.length > 120)) ||
+      (pointage?.site !== undefined &&
+        (typeof pointage.site !== "string" || pointage.site.length > 120)) ||
       (pointage?.retard_minutes !== undefined &&
+        posteMode !== "flexible" &&
         (!Number.isFinite(retard) || retard < 0 || retard > 1440))
     ) {
       return json({ erreur: "pointage_invalide" }, 400);
@@ -285,7 +295,9 @@ async function routePointages(request, env) {
         matricule: String(pointage.matricule || ""),
         employe: String(pointage.employe || ""),
         poste: String(pointage.poste || ""),
-        retard_minutes: Number.isFinite(retard) ? retard : 0,
+        site: String(pointage.site || "").slice(0, 120),
+        poste_mode: posteMode,
+        retard_minutes: posteMode === "flexible" ? 0 : Number.isFinite(retard) ? retard : 0,
         statut_validation: ["a_valider", "valide", "rejete"].includes(
           String(pointage.statut_validation || ""),
         )
@@ -341,6 +353,11 @@ async function routePointages(request, env) {
         pointage.statut,
         pointage.id,
         maintenant,
+        sansFormule(pointage.site || ""),
+        pointage.poste_mode === "flexible" ? "flexible" : "standard",
+        pointage.statut_validation === "a_valider" ? "a_valider" : "",
+        String(pointage.date_local || ""),
+        String(pointage.heure_locale || ""),
       ]);
       const resultat = await ecrireLignes(env, {
         spreadsheetId: installation.spreadsheet_id,
@@ -464,6 +481,7 @@ async function routeValidationPointage(request, env) {
     ? pointage.heure_locale
     : horodatage.slice(11, 16);
   const retard = Number(pointage.retard_minutes);
+  const posteMode = pointage.poste_mode === "flexible" ? "flexible" : "standard";
   const propre = {
     id: pointage.id,
     horodatage,
@@ -478,7 +496,14 @@ async function routeValidationPointage(request, env) {
     matricule: String(pointage.matricule || "").slice(0, 80),
     employe: String(pointage.employe || "").slice(0, 200),
     poste: String(pointage.poste || "").slice(0, 120),
-    retard_minutes: Number.isFinite(retard) && retard >= 0 && retard <= 1440 ? retard : 0,
+    site: String(pointage.site || "").slice(0, 120),
+    poste_mode: posteMode,
+    retard_minutes:
+      posteMode === "flexible"
+        ? 0
+        : Number.isFinite(retard) && retard >= 0 && retard <= 1440
+          ? retard
+          : 0,
   };
 
   try {
@@ -524,7 +549,7 @@ async function routeValidationPointage(request, env) {
   }
 }
 
-/** Export des lignes A:H de l'installation appelante uniquement. */
+/** Export des lignes A:I de l'installation appelante uniquement. */
 async function routeExport(request, env) {
   if (await limiteDepassee(request, env)) {
     return json({ erreur: "trop_de_tentatives", retry_after: 60 }, 429);
@@ -547,6 +572,47 @@ async function routeExport(request, env) {
   });
 }
 
+/* ------------------------------------------------------------------ */
+/* Codes d'activation                                                  */
+/* ------------------------------------------------------------------ */
+
+function repondreErreurActivation(erreur) {
+  if (erreur instanceof ActivationErreur) {
+    return json({ erreur: erreur.code, detail: erreur.message }, erreur.status);
+  }
+  console.error("[activation]", erreur);
+  return json(
+    {
+      erreur: "activation_indisponible",
+      detail: "Vérification du code d'activation momentanément impossible. Réessayez.",
+    },
+    502,
+  );
+}
+
+/** Vérifie ou consomme un code d'activation pour l'installation appelante. */
+async function routeActivation(request, env, action) {
+  if (await limiteDepassee(request, env)) {
+    return json({ erreur: "trop_de_tentatives", retry_after: 60 }, 429);
+  }
+  const jeton = String(request.headers.get(EN_TETE_JETON) || "").trim();
+  if (!jetonValide(jeton)) return json({ erreur: "jeton_installation_invalide" }, 400);
+
+  /* Identifiant court et stable du poste, dérivé du jeton d'installation. */
+  const installation = (await hashJeton(jeton)).slice(0, 16);
+  const code = (await lireCorps(request))?.code;
+
+  try {
+    const activation =
+      action === "consommer"
+        ? await consommerActivation(env, { code, installation })
+        : await verifierActivation(env, { code, installation });
+    return json({ ok: true, activation });
+  } catch (erreur) {
+    return repondreErreurActivation(erreur);
+  }
+}
+
 async function routerApi(request, env, url) {
   if (request.method === "GET" && url.pathname === "/api/sante") return routeSante();
   if (request.method === "GET" && url.pathname === "/api/config/public") {
@@ -566,6 +632,12 @@ async function routerApi(request, env, url) {
   }
   if (request.method === "GET" && url.pathname === "/api/client/export") {
     return routeExport(request, env);
+  }
+  if (request.method === "POST" && url.pathname === "/api/activation/verifier") {
+    return routeActivation(request, env, "verifier");
+  }
+  if (request.method === "POST" && url.pathname === "/api/activation/consommer") {
+    return routeActivation(request, env, "consommer");
   }
   return json({ erreur: "route_inconnue" }, 404);
 }

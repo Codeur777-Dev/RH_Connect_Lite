@@ -25,6 +25,7 @@ import { verifierEmpreinte, testerAgent } from "../../lib/empreinte";
 import { verifierAntiTriche } from "../../lib/etatPoste";
 import {
   enregistrerPointage,
+  preVerifierPointage,
   LIBELLES_POINTAGE,
   type MethodePointage,
   type TypePointage,
@@ -223,6 +224,12 @@ export default function Pointage({ kiosque = false }: { kiosque?: boolean }) {
       return true;
     }
 
+    const erreurOrdre = await preVerifierPointage(cible.id, typeEnAttente);
+    if (erreurOrdre) {
+      informer(erreurOrdre, "erreur");
+      return true;
+    }
+
     /* Badge identifié : la capture photo est obligatoire et le pointage reste
        un pointage « badge », à valider par l'Administrateur (comparaison avec
        la photo de référence). Aucune vérification biométrique ici. */
@@ -306,6 +313,11 @@ export default function Pointage({ kiosque = false }: { kiosque?: boolean }) {
     try {
       const antiTriche = await verifierAntiTriche();
       if (!antiTriche.ok) throw new Error(antiTriche.message);
+      const erreurOrdre = await preVerifierPointage(employe.id, type);
+      if (erreurOrdre) {
+        informer(erreurOrdre, "erreur");
+        return;
+      }
       setTypeEnAttente(type);
       setCaptureEnAttente({ type, employe });
     } catch (erreur) {
@@ -380,13 +392,13 @@ export default function Pointage({ kiosque = false }: { kiosque?: boolean }) {
     }
   }
 
-  /** Écriture du pointage puis synchronisation immédiate. */
+  /** Écriture du pointage puis synchronisation en arrière-plan. */
   async function finaliserPointage(
     attente: PointageEnAttente,
     methode: MethodePointage,
     photo?: string,
   ): Promise<void> {
-    setConsigne("Écriture du pointage…");
+    setConsigne("Enregistrement du pointage…");
     const resultat = await enregistrerPointage({
       utilisateurId: attente.employe.id,
       type: attente.type,
@@ -405,13 +417,12 @@ export default function Pointage({ kiosque = false }: { kiosque?: boolean }) {
       /* La notification sera rattrapée à la prochaine lecture de la base. */
     }
 
-    const synchronisation = await synchroniserMaintenant({ declencheur: "pointage" });
-    informer(
-      synchronisation.ok
-        ? `${resultat.message} ${synchronisation.message}`
-        : `${resultat.message} Synchronisation différée : ${synchronisation.message}`,
-      "succes",
-    );
+    informer(resultat.message, "succes");
+
+    // Synchronisation en arrière-plan : ne pas bloquer l'utilisateur.
+    void synchroniserMaintenant({ declencheur: "pointage" })
+      .then(() => rafraichirFile().catch(() => undefined))
+      .catch(() => rafraichirFile().catch(() => undefined));
   }
 
   async function verifierEtEnregistrer(attente: PointageEnAttente, methode: Methode) {

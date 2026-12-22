@@ -3,7 +3,7 @@
  * compte de service. La clé JSON n'est jamais envoyée au navigateur.
  *
  * Deux onglets sont alimentés :
- *   - l'onglet configuré : journal A:H, une ligne par pointage (poste inclus) ;
+ *   - l'onglet configuré : journal A:M, une ligne par pointage (poste, site et signature masquée) ;
  *   - l'onglet « Synthèse » : une ligne par employé et par jour, avec les heures,
  *     les différents retards, le total et les heures travaillées. Les colonnes
  *     en retard reçoivent un fond rouge.
@@ -12,31 +12,47 @@
  * Google. Il ne doit jamais être signalé comme « synchronisé » au navigateur.
  */
 
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { dirname } from "node:path";
-import { GoogleAuth } from "google-auth-library";
-import { attribuerCompte, journaliser, lireAffectationCompte } from "./store.js";
 import {
+  COLONNE_MASQUEE_JOURNAL,
   COLONNES,
   COLONNES_SYNTHESE,
+  COLONNES_SYNTHESE_ENSEIGNANT,
+  COLONNE_SIGNATURE_ENSEIGNANT,
   NOM_SYNTHESE,
+  NOM_SYNTHESE_EMPLOYE,
+  NOM_SYNTHESE_ENSEIGNANT,
+  NOM_SYNTHESE_LEGACY,
+  appliquerPointageEnseignant,
   cleSynthese,
   construireLigneSynthese,
+  creerEtatSyntheseEnseignant,
+  estPointageFlexible,
   migrerLigneSynthese,
+  normaliserHeure,
+  pointagesDepuisJournal,
   sansFormule,
 } from "./sheets-core.js";
 
 /* Les règles pures sont partagées avec le Worker Cloudflare : une seule
    définition des colonnes et des calculs de synthèse. */
 export {
+  COLONNE_MASQUEE_JOURNAL,
   COLONNES,
   COLONNES_SYNTHESE,
+  COLONNES_SYNTHESE_ENSEIGNANT,
+  COLONNE_SIGNATURE_ENSEIGNANT,
   NOM_SYNTHESE,
+  NOM_SYNTHESE_EMPLOYE,
+  NOM_SYNTHESE_ENSEIGNANT,
+  NOM_SYNTHESE_LEGACY,
+  appliquerPointageEnseignant,
   cleSynthese,
   construireLigneSynthese,
+  creerEtatSyntheseEnseignant,
+  estPointageFlexible,
   migrerLigneSynthese,
+  normaliserHeure,
+  pointagesDepuisJournal,
   sansFormule,
 };
 
@@ -156,13 +172,13 @@ async function obtenirOnglet(client, spreadsheetId, sheetName) {
 }
 
 /**
- * Garantit la présence de la ligne d'en-tête A:H. Si l'onglet contient déjà
- * des pointages sans en-tête, une ligne est insérée en haut pour ne rien
- * écraser ; les données existantes sont conservées et décalées d'une ligne.
+ * Garantit la présence de la ligne d'en-tête A:K (J:K masquées). Si l'onglet
+ * contient déjà des pointages sans en-tête, une ligne est insérée en haut pour
+ * ne rien écraser ; les données existantes sont conservées et décalées.
  */
 async function assurerEntetes(client, spreadsheetId, sheetName, sheetId) {
   const lecture = await client.request({
-    url: `${urlOnglet(spreadsheetId, sheetName)}!A1:H1`,
+    url: `${urlOnglet(spreadsheetId, sheetName)}!A1:K1`,
     method: "GET",
   });
   const premiere = lecture.data?.values?.[0] || [];
@@ -191,14 +207,14 @@ async function assurerEntetes(client, spreadsheetId, sheetName, sheetId) {
     }
 
     await client.request({
-      url: `${urlOnglet(spreadsheetId, sheetName)}!A1:H1`,
+      url: `${urlOnglet(spreadsheetId, sheetName)}!A1:K1`,
       method: "PUT",
       params: { valueInputOption: "RAW" },
       data: { values: [COLONNES] },
     });
   }
 
-  /* Couleur verte lisible sur la ligne d'en-tête Sheet1 (appliquée à chaque passage). */
+  /* Couleur verte sur l'en-tête + masquage des colonnes techniques J:K. */
   await client.request({
     url: `${urlClasseur(spreadsheetId)}:batchUpdate`,
     method: "POST",
@@ -214,6 +230,13 @@ async function assurerEntetes(client, spreadsheetId, sheetName, sheetId) {
               },
             },
             fields: "userEnteredFormat(backgroundColor,textFormat)",
+          },
+        },
+        {
+          updateDimensionProperties: {
+            range: { sheetId, dimension: "COLUMNS", startIndex: COLONNE_MASQUEE_JOURNAL, endIndex: COLONNES.length },
+            properties: { hiddenByUser: true },
+            fields: "hiddenByUser",
           },
         },
       ],
@@ -239,7 +262,7 @@ export async function testerClasseur({ spreadsheetId, sheetName }) {
 
   const maintenant = new Date().toISOString();
   const ajout = await client.request({
-    url: `${urlOnglet(spreadsheetId, sheetName)}!A:H:append`,
+    url: `${urlOnglet(spreadsheetId, sheetName)}!A:K:append`,
     method: "POST",
     params: { valueInputOption: "USER_ENTERED", insertDataOption: "INSERT_ROWS" },
     data: {
@@ -253,6 +276,9 @@ export async function testerClasseur({ spreadsheetId, sheetName }) {
           "a_supprimer",
           "TEST-INSTALLATION",
           sansFormule(maintenant),
+          "",
+          "",
+          "",
         ],
       ],
     },
@@ -282,177 +308,231 @@ export async function testerClasseur({ spreadsheetId, sheetName }) {
 }
 
 /**
- * Alimente l'onglet « Synthèse » : une ligne par employé et par jour. Les
- * colonnes de retard reçoivent un fond rouge.
+ * Alimente l'onglet "Synthèse Employé" : une ligne par employé standard et par jour.
  */
-async function ecrireSynthese(client, spreadsheetId, pointages) {
+async function ecrireSyntheseEmploye(client, spreadsheetId, pointages) {
   if (!pointages.length) return { ok: true, lignes: 0, en_retard: 0 };
+  const metadonnees = await client.request({ url: `${urlClasseur(spreadsheetId)}?fields=sheets.properties.sheetId,sheets.properties.title,sheets.basicFilter`, method: "GET" });
+  const feuilles = metadonnees.data?.sheets || [];
+  let onglet = feuilles.find(item => item.properties?.title === NOM_SYNTHESE_EMPLOYE);
+  const legacy = feuilles.find(item => item.properties?.title === NOM_SYNTHESE_LEGACY);
+  const misesEnPage = [];
+  if (!onglet && legacy) {
+    const legacyId = Number(legacy.properties?.sheetId);
+    if (Number.isFinite(legacyId)) {
+      await client.request({ url: `${urlClasseur(spreadsheetId)}:batchUpdate`, method: "POST", data: { requests: [{ updateSheetProperties: { properties: { sheetId: legacyId, title: NOM_SYNTHESE_EMPLOYE }, fields: "title" } }] } });
+      onglet = { ...legacy, properties: { ...legacy.properties, title: NOM_SYNTHESE_EMPLOYE } };
+    }
+  }
+  if (!onglet) {
+    const creation = await client.request({ url: `${urlClasseur(spreadsheetId)}:batchUpdate`, method: "POST", data: { requests: [{ addSheet: { properties: { title: NOM_SYNTHESE_EMPLOYE } } }] } });
+    onglet = creation.data?.replies?.[0]?.addSheet?.properties;
+    if (!onglet) throw new Error("Impossible de créer l'onglet \"Synthèse Employé\".");
+  }
+  const sheetId = Number(onglet.properties?.sheetId ?? onglet.sheetId);
+  if (!Number.isFinite(sheetId)) throw new Error("Identifiant de l'onglet \"Synthèse Employé\" introuvable.");
+  misesEnPage.push({ updateSheetProperties: { properties: { sheetId, gridProperties: { frozenRowCount: 1 } }, fields: "gridProperties.frozenRowCount" } });
+  await client.request({ url: `${urlOnglet(spreadsheetId, NOM_SYNTHESE_EMPLOYE)}!A1:Q1`, method: "PUT", params: { valueInputOption: "RAW" }, data: { values: [COLONNES_SYNTHESE] } });
+  misesEnPage.push({ repeatCell: { range: { sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 17 }, cell: { userEnteredFormat: { backgroundColor: { red: 0.12, green: 0.24, blue: 0.45 }, textFormat: { bold: true, foregroundColor: { red: 1, green: 1, blue: 1 } } } }, fields: "userEnteredFormat(backgroundColor,textFormat)" } });
+  if (!onglet.basicFilter) misesEnPage.push({ setBasicFilter: { filter: { range: { sheetId, startRowIndex: 0, startColumnIndex: 0, endColumnIndex: COLONNES_SYNTHESE.length } } } });
+  const lecture = await client.request({ url: `${urlOnglet(spreadsheetId, NOM_SYNTHESE_EMPLOYE)}!A2:Q5000`, method: "GET" });
+  const parCle = new Map();
+  (lecture.data?.values || []).forEach((valeurs, index) => { const ligne = migrerLigneSynthese(valeurs); const cle = `${ligne[0] || ""}|${ligne[14] || ""}`; if (cle !== "|") parCle.set(cle, { numero: index + 2, valeurs: ligne }); });
+  const modifiees = new Map();
+  for (const pointage of pointages) { const cle = cleSynthese(pointage); const precedente = modifiees.get(cle) || parCle.get(cle); modifiees.set(cle, { numero: precedente?.numero ?? null, valeurs: construireLigneSynthese(pointage, precedente?.valeurs || []) }); }
+  const aAjouter = []; const aModifier = []; const cellulesRouge = []; let prochaineLigne = (lecture.data?.values || []).length + 2; let enRetard = 0;
+  const marquerRouge = (ligne, index) => { cellulesRouge.push({ repeatCell: { range: { sheetId, startRowIndex: ligne - 1, endRowIndex: ligne, startColumnIndex: index, endColumnIndex: index + 1 }, cell: { userEnteredFormat: { backgroundColor: { red: 1, green: 0.82, blue: 0.82 }, textFormat: { bold: true, foregroundColor: { red: 0.6, green: 0, blue: 0 } } } }, fields: "userEnteredFormat(backgroundColor,textFormat)" } }); };
+  for (const { numero, valeurs } of modifiees.values()) {
+    const ligne = numero ?? prochaineLigne++;
+    if (numero) aModifier.push({ range: `${NOM_SYNTHESE_EMPLOYE}!A${ligne}:Q${ligne}`, values: [valeurs] }); else aAjouter.push(valeurs);
+    misesEnPage.push({ repeatCell: { range: { sheetId, startRowIndex: ligne - 1, endRowIndex: ligne, startColumnIndex: 3, endColumnIndex: 13 }, cell: { userEnteredFormat: { backgroundColor: { red: 1, green: 1, blue: 1 } } }, fields: "userEnteredFormat.backgroundColor" } });
+    const total = Number(valeurs[12]) || 0;
+    if (total > 0) { enRetard += 1; const colonnes = [7, 12, ...[8, 9, 10, 11].filter(index => (Number(valeurs[index]) || 0) > 0)].filter((index, position, liste) => liste.indexOf(index) === position); for (const index of colonnes) marquerRouge(ligne, index); }
+  }
+  if (aAjouter.length) await client.request({ url: `${urlOnglet(spreadsheetId, NOM_SYNTHESE_EMPLOYE)}!A:Q:append`, method: "POST", params: { valueInputOption: "USER_ENTERED", insertDataOption: "INSERT_ROWS" }, data: { values: aAjouter } });
+  if (aModifier.length) await client.request({ url: `${urlClasseur(spreadsheetId)}/values:batchUpdate`, method: "POST", params: { valueInputOption: "USER_ENTERED" }, data: { valueInputOption: "USER_ENTERED", data: aModifier } });
+  const requetes = [...misesEnPage, ...cellulesRouge];
+  if (requetes.length) await client.request({ url: `${urlClasseur(spreadsheetId)}:batchUpdate`, method: "POST", data: { requests: requetes } });
+  return { ok: true, lignes: modifiees.size, en_retard: enRetard };
+}
 
-  const metadonnees = await client.request({
-    url: `${urlClasseur(spreadsheetId)}?fields=sheets.properties.sheetId,sheets.properties.title,sheets.basicFilter`,
+/**
+ * Reconstruit intégralement « Synthèse Enseignant » à partir du journal signé
+ * A:M de l'onglet source : chaque pointage porte son ID, son horodatage exact,
+ * son mode et son état de validation. Le résultat ne dépend jamais de l'ordre
+ * des lots reçus ni des lignes corrompues précédemment écrites.
+ * Les colonnes K:N de la synthèse conservent la signature (ID + horodatages)
+ * de chaque paire, masquées dans l'interface.
+ */
+async function ecrireSyntheseEnseignant(client, spreadsheetId, sheetName, pointages) {
+  const nbCols = COLONNES_SYNTHESE_ENSEIGNANT.length;
+  const derniereColonne = String.fromCharCode(64 + nbCols);
+  const urlSynth = urlOnglet(spreadsheetId, NOM_SYNTHESE_ENSEIGNANT);
+
+  const journal = await client.request({
+    url: `${urlOnglet(spreadsheetId, sheetName)}!A2:${String.fromCharCode(64 + COLONNES.length)}5000`,
     method: "GET",
   });
-  let onglet = (metadonnees.data?.sheets || []).find(item => item.properties?.title === NOM_SYNTHESE);
-  const misesEnPage = [];
+  const lignesJournal = (journal.data?.values || []).map(valeurs =>
+    Array.from({ length: COLONNES.length }, (_, i) => valeurs[i] ?? ""),
+  );
+  const postesFlexibles = new Set();
+  for (const valeurs of lignesJournal) {
+    if (String(valeurs[9] || "").trim() === "flexible" && String(valeurs[1] || "").trim()) {
+      postesFlexibles.add(String(valeurs[1]).trim());
+    }
+  }
+  for (const pointage of pointages) {
+    if (estPointageFlexible(pointage) && pointage.poste) {
+      postesFlexibles.add(String(pointage.poste).trim());
+    }
+  }
+  const pointagesChrono = pointagesDepuisJournal(lignesJournal, postesFlexibles);
+  const etat = creerEtatSyntheseEnseignant([]);
+  for (const pointage of pointagesChrono) appliquerPointageEnseignant(etat, pointage);
+  const toutesLignes = etat.lignes.map(ligne => ligne.valeurs.map(sansFormule));
 
+  const metadonnees = await client.request({
+    url: `${urlClasseur(spreadsheetId)}?fields=sheets.properties.sheetId,sheets.properties.title,sheets.basicFilter,sheets.mergedCells`,
+    method: "GET",
+  });
+  let onglet = (metadonnees.data?.sheets || []).find(item => item.properties?.title === NOM_SYNTHESE_ENSEIGNANT);
   if (!onglet) {
     const creation = await client.request({
       url: `${urlClasseur(spreadsheetId)}:batchUpdate`,
       method: "POST",
-      data: { requests: [{ addSheet: { properties: { title: NOM_SYNTHESE } } }] },
+      data: { requests: [{ addSheet: { properties: { title: NOM_SYNTHESE_ENSEIGNANT } } }] },
     });
     onglet = creation.data?.replies?.[0]?.addSheet?.properties;
-    if (!onglet) throw new Error("Impossible de créer l'onglet « Synthèse ».");
+    if (!onglet) throw new Error("Impossible de créer l'onglet \"Synthèse Enseignant\".");
   }
   const sheetId = Number(onglet.properties?.sheetId ?? onglet.sheetId);
-  if (!Number.isFinite(sheetId)) throw new Error("Identifiant de l'onglet « Synthèse » introuvable.");
-  misesEnPage.push({
-    updateSheetProperties: {
-      properties: { sheetId, gridProperties: { frozenRowCount: 1 } },
-      fields: "gridProperties.frozenRowCount",
-    },
-  });
+  if (!Number.isFinite(sheetId)) throw new Error("Identifiant de l'onglet \"Synthèse Enseignant\" introuvable.");
 
-  /* Les en-têtes sont réécrits à chaque lot : migre un ancien onglet 11 colonnes. */
+  const lecture = await client.request({ url: `${urlSynth}!A2:${derniereColonne}5000`, method: "GET" });
+  const ancienDernier = (lecture.data?.values || []).length + 1;
+
+  /* Dissoudre les fusions existantes avant de réécrire les lignes (cosmétique). */
+  try {
+    const preparation = (onglet.mergedCells || []).map(range => ({ unmergeCells: { range } }));
+    if (preparation.length) {
+      await client.request({ url: `${urlClasseur(spreadsheetId)}:batchUpdate`, method: "POST", data: { requests: preparation } });
+    }
+  } catch (erreur) {
+    journaliser("synthese_enseignant_unmerge_echec", spreadsheetId, String(erreur.message || erreur));
+  }
+
   await client.request({
-    url: `${urlOnglet(spreadsheetId, NOM_SYNTHESE)}!A1:P1`,
+    url: `${urlSynth}!A1:${derniereColonne}1`,
     method: "PUT",
     params: { valueInputOption: "RAW" },
-    data: { values: [COLONNES_SYNTHESE] },
+    data: { values: [COLONNES_SYNTHESE_ENSEIGNANT] },
   });
-  misesEnPage.push({
-    repeatCell: {
-      range: { sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 16 },
-      cell: {
-        userEnteredFormat: {
-          backgroundColor: { red: 0.12, green: 0.24, blue: 0.45 },
-          textFormat: { bold: true, foregroundColor: { red: 1, green: 1, blue: 1 } },
-        },
-      },
-      fields: "userEnteredFormat(backgroundColor,textFormat)",
-    },
-  });
+  if (toutesLignes.length) {
+    await client.request({
+      url: `${urlSynth}!A2:${derniereColonne}${toutesLignes.length + 1}`,
+      method: "PUT",
+      params: { valueInputOption: "RAW" },
+      data: { values: toutesLignes },
+    });
+  }
+  /* Efface les lignes héritées en trop (réparation des blocs corrompus). */
+  const debutEffacement = toutesLignes.length + 2;
+  if (debutEffacement <= ancienDernier) {
+    await client.request({
+      url: `${urlSynth}!A${debutEffacement}:${derniereColonne}${ancienDernier}:clear`,
+      method: "POST",
+      data: {},
+    });
+  }
 
-  /* Filtres par colonne sur la ligne d'en-tête (nom, heures, statut, retards…). */
-  if (!onglet.basicFilter) {
-    misesEnPage.push({
-      setBasicFilter: {
-        filter: {
-          range: {
-            sheetId,
-            startRowIndex: 0,
-            startColumnIndex: 0,
-            endColumnIndex: COLONNES_SYNTHESE.length,
+  /* Mise en forme (non bloquante pour les données). */
+  try {
+    const misesEnPage = [
+      { updateSheetProperties: { properties: { sheetId, gridProperties: { frozenRowCount: 1 } }, fields: "gridProperties.frozenRowCount" } },
+      {
+        repeatCell: {
+          range: { sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: nbCols },
+          cell: {
+            userEnteredFormat: {
+              backgroundColor: { red: 0.12, green: 0.24, blue: 0.45 },
+              textFormat: { bold: true, foregroundColor: { red: 1, green: 1, blue: 1 } },
+            },
           },
+          fields: "userEnteredFormat(backgroundColor,textFormat)",
         },
       },
-    });
-  }
-
-  const lecture = await client.request({
-    url: `${urlOnglet(spreadsheetId, NOM_SYNTHESE)}!A2:P5000`,
-    method: "GET",
-  });
-  const parCle = new Map();
-  (lecture.data?.values || []).forEach((valeurs, index) => {
-    const ligne = migrerLigneSynthese(valeurs);
-    const cle = `${ligne[0] || ""}|${ligne[14] || ""}`;
-    if (cle !== "|") parCle.set(cle, { numero: index + 2, valeurs: ligne });
-  });
-
-  const modifiees = new Map();
-  for (const pointage of pointages) {
-    const cle = cleSynthese(pointage);
-    const precedente = modifiees.get(cle) || parCle.get(cle);
-    modifiees.set(cle, {
-      numero: precedente?.numero ?? null,
-      valeurs: construireLigneSynthese(pointage, precedente?.valeurs || []),
-    });
-  }
-
-  const aAjouter = [];
-  const aModifier = [];
-  const cellulesRouge = [];
-  let prochaineLigne = (lecture.data?.values || []).length + 2;
-  let enRetard = 0;
-
-  for (const { numero, valeurs } of modifiees.values()) {
-    const ligne = numero ?? prochaineLigne++;
-    if (numero) aModifier.push({ range: `${NOM_SYNTHESE}!A${ligne}:P${ligne}`, values: [valeurs] });
-    else aAjouter.push(valeurs);
-
-    /* On efface d'abord l'ancien fond des colonnes de retard : une mise à jour
-       ne doit pas conserver le rouge d'un pointage précédent devenu sans retard. */
-    misesEnPage.push({
+      {
+        updateDimensionProperties: {
+          range: { sheetId, dimension: "COLUMNS", startIndex: COLONNE_SIGNATURE_ENSEIGNANT, endIndex: nbCols },
+          properties: { hiddenByUser: true },
+          fields: "hiddenByUser",
+        },
+      },
+    ];
+    if (!onglet.basicFilter) {
+      misesEnPage.push({ setBasicFilter: { filter: { range: { sheetId, startRowIndex: 0, startColumnIndex: 0, endColumnIndex: COLONNE_SIGNATURE_ENSEIGNANT } } } });
+    }
+    if (toutesLignes.length) {
+      misesEnPage.push({
+        repeatCell: {
+          range: { sheetId, startRowIndex: 1, endRowIndex: toutesLignes.length + 1, startColumnIndex: 5, endColumnIndex: 7 },
+          cell: { userEnteredFormat: { backgroundColor: { red: 1, green: 1, blue: 1 } } },
+          fields: "userEnteredFormat.backgroundColor",
+        },
+      });
+    }
+    const marquerRouge = (ligne, index) => misesEnPage.push({
       repeatCell: {
-        range: {
-          sheetId,
-          startRowIndex: ligne - 1,
-          endRowIndex: ligne,
-          startColumnIndex: 7,
-          endColumnIndex: 13,
-        },
-        cell: { userEnteredFormat: { backgroundColor: { red: 1, green: 1, blue: 1 } } },
-        fields: "userEnteredFormat.backgroundColor",
+        range: { sheetId, startRowIndex: ligne - 1, endRowIndex: ligne, startColumnIndex: index, endColumnIndex: index + 1 },
+        cell: { userEnteredFormat: { backgroundColor: { red: 1, green: 0.82, blue: 0.82 }, textFormat: { bold: true, foregroundColor: { red: 0.6, green: 0, blue: 0 } } } },
+        fields: "userEnteredFormat(backgroundColor,textFormat)",
       },
     });
+    etat.lignes.forEach((ligne, index) => {
+      const numero = index + 2;
+      if (ligne.surlignerArrivee) marquerRouge(numero, 5);
+      if (ligne.surlignerDepart) marquerRouge(numero, 6);
+    });
 
-    const total = Number(valeurs[12]) || 0;
-    if (total > 0) {
-      enRetard += 1;
-      const colonnes = [7, 12, ...[8, 9, 10, 11].filter(index => (Number(valeurs[index]) || 0) > 0)]
-        .filter((index, position, liste) => liste.indexOf(index) === position);
-      for (const index of colonnes) {
-        cellulesRouge.push({
-          repeatCell: {
-            range: {
-              sheetId,
-              startRowIndex: ligne - 1,
-              endRowIndex: ligne,
-              startColumnIndex: index,
-              endColumnIndex: index + 1,
-            },
-            cell: {
-              userEnteredFormat: {
-                backgroundColor: { red: 1, green: 0.82, blue: 0.82 },
-                textFormat: { bold: true, foregroundColor: { red: 0.6, green: 0, blue: 0 } },
-              },
-            },
-            fields: "userEnteredFormat(backgroundColor,textFormat)",
-          },
-        });
+    /* Fusions verticales par bloc contigu (même jour + matricule). */
+    const colonnesFusionnees = [0, 1, 2, 3, 4, 8];
+    const groupes = new Map();
+    etat.lignes.forEach((ligne, index) => {
+      if (!groupes.has(ligne.cleJour)) groupes.set(ligne.cleJour, []);
+      groupes.get(ligne.cleJour).push(index + 2);
+    });
+    for (const numeros of groupes.values()) {
+      if (numeros.length < 2) continue;
+      const contigu = numeros.every((n, i) => i === 0 || n === numeros[i - 1] + 1);
+      if (!contigu) continue;
+      const debut = numeros[0] - 1;
+      const fin = numeros[numeros.length - 1];
+      for (const col of colonnesFusionnees) {
+        misesEnPage.push({ mergeCells: { range: { sheetId, startRowIndex: debut, endRowIndex: fin, startColumnIndex: col, endColumnIndex: col + 1 }, mergeType: "MERGE_ALL" } });
+        misesEnPage.push({ repeatCell: { range: { sheetId, startRowIndex: debut, endRowIndex: fin, startColumnIndex: col, endColumnIndex: col + 1 }, cell: { userEnteredFormat: { verticalAlignment: "MIDDLE" } }, fields: "userEnteredFormat.verticalAlignment" } });
       }
     }
+    if (misesEnPage.length) {
+      await client.request({ url: `${urlClasseur(spreadsheetId)}:batchUpdate`, method: "POST", data: { requests: misesEnPage } });
+    }
+  } catch (erreur) {
+    journaliser("synthese_enseignant_format_echec", spreadsheetId, String(erreur.message || erreur));
   }
-
-  if (aAjouter.length) {
-    await client.request({
-      url: `${urlOnglet(spreadsheetId, NOM_SYNTHESE)}!A:P:append`,
-      method: "POST",
-      params: { valueInputOption: "USER_ENTERED", insertDataOption: "INSERT_ROWS" },
-      data: { values: aAjouter },
-    });
-  }
-  if (aModifier.length) {
-    await client.request({
-      url: `${urlClasseur(spreadsheetId)}/values:batchUpdate`,
-      method: "POST",
-      params: { valueInputOption: "USER_ENTERED" },
-      data: { valueInputOption: "USER_ENTERED", data: aModifier },
-    });
-  }
-  const requetes = [...misesEnPage, ...cellulesRouge];
-  if (requetes.length) {
-    await client.request({
-      url: `${urlClasseur(spreadsheetId)}:batchUpdate`,
-      method: "POST",
-      data: { requests: requetes },
-    });
-  }
-
-  return { ok: true, lignes: modifiees.size, en_retard: enRetard };
+  return { ok: true, lignes: toutesLignes.length };
 }
 
+async function ecrireSynthese(client, spreadsheetId, sheetName, pointages) {
+  if (!pointages.length) return { ok: true, lignes: 0, en_retard: 0 };
+  const standards = []; const flexibles = [];
+  for (const p of pointages) (estPointageFlexible(p) ? flexibles : standards).push(p);
+  const resultats = [];
+  if (standards.length) { try { resultats.push({ nom: NOM_SYNTHESE_EMPLOYE, ...(await ecrireSyntheseEmploye(client, spreadsheetId, standards)) }); } catch (e) { resultats.push({ nom: NOM_SYNTHESE_EMPLOYE, ok: false, message: String(e.message || e) }); } }
+  if (flexibles.length) { try { resultats.push({ nom: NOM_SYNTHESE_ENSEIGNANT, ...(await ecrireSyntheseEnseignant(client, spreadsheetId, sheetName, flexibles)) }); } catch (e) { resultats.push({ nom: NOM_SYNTHESE_ENSEIGNANT, ok: false, message: String(e.message || e) }); } }
+  const echecs = resultats.filter(r => !r.ok);
+  if (echecs.length) return { ok: false, message: echecs.map(r => `${r.nom}: ${r.message}`).join(" | "), lignes: resultats.reduce((s, r) => s + (r.lignes || 0), 0), en_retard: resultats.reduce((s, r) => s + (r.en_retard || 0), 0) };
+  return { ok: true, lignes: resultats.reduce((s, r) => s + (r.lignes || 0), 0), en_retard: resultats.reduce((s, r) => s + (r.en_retard || 0), 0) };
+}
 /** Retrouve la ligne d'un pointage par son ID (colonne G), même si elle a bougé. */
 async function trouverLigneParId(client, spreadsheetId, sheetName, id) {
   const reponse = await client.request({
@@ -466,7 +546,7 @@ async function trouverLigneParId(client, spreadsheetId, sheetName, id) {
   return null;
 }
 
-/** Applique une couleur de fond à une ligne complète A:H. */
+/** Applique une couleur de fond à une ligne complète A:I. */
 async function colorerLigne(client, spreadsheetId, sheetId, numero, couleur) {
   await client.request({
     url: `${urlClasseur(spreadsheetId)}:batchUpdate`,
@@ -536,9 +616,18 @@ export async function traiterValidation({ spreadsheetId, sheetName, id, action, 
   }
 
   let synthese;
-  if (numero) await colorerLigne(client, spreadsheetId, sheetId, numero, COULEUR_NORMALE);
+  if (numero) {
+    await colorerLigne(client, spreadsheetId, sheetId, numero, COULEUR_NORMALE);
+    /* Validation acceptée : la colonne masquée K ne bloque plus la synthèse. */
+    await client.request({
+      url: `${urlOnglet(spreadsheetId, sheetName)}!K${numero}`,
+      method: "PUT",
+      params: { valueInputOption: "RAW" },
+      data: { values: [[""]] },
+    });
+  }
   try {
-    synthese = await ecrireSynthese(client, spreadsheetId, pointage ? [pointage] : []);
+    synthese = await ecrireSynthese(client, spreadsheetId, sheetName, pointage ? [pointage] : []);
   } catch (erreur) {
     synthese = { ok: false, message: String(erreur.message || erreur) };
     journaliser("synthese_echec", spreadsheetId, `${NOM_SYNTHESE} · ${synthese.message}`);
@@ -553,7 +642,7 @@ export async function traiterValidation({ spreadsheetId, sheetName, id, action, 
 
 /**
  * Écriture réelle des pointages. `ids` permet de renvoyer la ligne Sheets
- * attribuée à chaque pointage (colonne ID de la ligne A:H). `pointages`
+ * attribuée à chaque pointage (colonne ID de la ligne A:I). `pointages`
  * contient les données structurées nécessaires à l'onglet Synthèse.
  * `idsAValider` : lignes badge colorées en orange et exclues de la Synthèse
  * jusqu'à la décision de l'Administrateur.
@@ -590,7 +679,7 @@ export async function ecrireLignes({
   const valeurs = lignes.map(ligne => ligne.map(sansFormule));
 
   const reponse = await client.request({
-    url: `${urlOnglet(spreadsheetId, sheetName)}!A:H:append`,
+    url: `${urlOnglet(spreadsheetId, sheetName)}!A:K:append`,
     method: "POST",
     params: { valueInputOption: "USER_ENTERED", insertDataOption: "INSERT_ROWS" },
     data: { values: valeurs },
@@ -635,7 +724,7 @@ export async function ecrireLignes({
 
   let synthese;
   try {
-    synthese = await ecrireSynthese(client, spreadsheetId, pointagesSynthese);
+    synthese = await ecrireSynthese(client, spreadsheetId, sheetName, pointagesSynthese);
   } catch (erreur) {
     synthese = { ok: false, message: String(erreur.message || erreur) };
     journaliser("synthese_echec", spreadsheetId, `${NOM_SYNTHESE} · ${synthese.message}`);
@@ -649,3 +738,209 @@ export async function ecrireLignes({
     synthese,
   };
 }
+
+/* ------------------------------------------------------------------ */
+/* Codes d'activation (classeur central, distinct du classeur client)  */
+/* ------------------------------------------------------------------ */
+
+/** Fond rouge clair d'une ligne de code déjà utilisée. */
+const COULEUR_CODE_UTILISE = { red: 0.957, green: 0.8, blue: 0.8 };
+
+/**
+ * Le classeur d'activation est servi par le PREMIER compte de service, sans
+ * affectation par classeur : les autres comptes peuvent ne pas y avoir accès.
+ */
+async function obtenirClientActivation() {
+  const comptes = listerComptesService();
+  const compte = comptes[0];
+  if (!compte) {
+    throw new Error(
+      "Aucun compte de service disponible pour lire le classeur des codes d'activation.",
+    );
+  }
+  if (!authentifications.has(compte.fichier)) {
+    authentifications.set(
+      compte.fichier,
+      new GoogleAuth({ keyFile: compte.fichier, scopes: [PORTEE] }),
+    );
+  }
+  return { client: await authentifications.get(compte.fichier).getClient(), email: compte.email };
+}
+
+/**
+ * Lit A:G du classeur d'activation. `UNFORMATTED_VALUE` renvoie les dates en
+ * numéros de série et les cases à cocher en booléens, quelle que soit la locale.
+ */
+async function lireLignesActivation(client) {
+  const reponse = await client.request({
+    url: `${urlOnglet(ACTIVATION_CONFIG.spreadsheetId, ACTIVATION_CONFIG.sheetName)}!A1:G`,
+    method: "GET",
+    params: { valueRenderOption: "UNFORMATTED_VALUE" },
+  });
+  return reponse.data?.values || [];
+}
+
+/** Retrouve la ligne (1 = en-tête) qui porte ce code, ou null. */
+function trouverLigneActivation(valeurs, code) {
+  const cible = normaliserCode(code);
+  for (let index = 0; index < valeurs.length; index += 1) {
+    const ligne = analyserLigneActivation(valeurs[index], index + 1);
+    if (ligne.code && ligne.code === cible) return ligne;
+  }
+  return null;
+}
+
+async function chercherLigneActivation(client, code) {
+  if (!codeValide(code)) {
+    throw new ActivationErreur("code_invalide", "Code d'activation invalide.", 400);
+  }
+  const ligne = trouverLigneActivation(await lireLignesActivation(client), code);
+  if (!ligne) {
+    throw new ActivationErreur("code_invalide", "Code d'activation invalide.", 404);
+  }
+  return ligne;
+}
+
+/** Ligne synthétique utilisée en mode test local (aucun accès Google). */
+function ligneActivationDeTest(code) {
+  return {
+    id: "TEST",
+    code,
+    maj: true,
+    utilisateurs_max: 999,
+    date_limite: "2099-12-31",
+    utilise_le: null,
+    installation: null,
+  };
+}
+
+/**
+ * Vérifie un code sans le consommer. Autorise le même code pour la même
+ * installation (rafraîchissement / renouvellement du cache local).
+ */
+export async function verifierActivation({ code, installation }) {
+  const codePropre = normaliserCode(code);
+  if (modeTestLocal()) {
+    journaliser(
+      "activation_verifiee_test_local",
+      ACTIVATION_CONFIG.spreadsheetId,
+      masquerCode(codePropre),
+    );
+    return construireActivation(ligneActivationDeTest(codePropre), installation);
+  }
+
+  const { client, email } = await obtenirClientActivation();
+  const ligne = await chercherLigneActivation(client, codePropre);
+  if (estDejaUtilisee(ligne) && ligne.installation !== installation) {
+    throw new ActivationErreur(
+      "code_deja_utilise",
+      "Ce code d'activation a déjà été utilisé sur un autre poste.",
+      409,
+    );
+  }
+
+  journaliser(
+    "activation_verifiee",
+    ACTIVATION_CONFIG.spreadsheetId,
+    `${ligne.id || "?"} · ${masquerCode(codePropre)} · ${email}`,
+  );
+  return construireActivation(ligne, installation);
+}
+
+/** Horodatage lisible et non ambigu pour la colonne « Utilisé le ». */
+function horodatageSheet(date = new Date()) {
+  return date.toISOString().slice(0, 19).replace("T", " ");
+}
+
+/**
+ * Marque un code comme utilisé : colonnes F/G et ligne entière en rouge.
+ * Idempotent : le même poste peut relancer la consommation sans erreur.
+ */
+export async function consommerActivation({ code, installation }) {
+  const codePropre = normaliserCode(code);
+  const maintenant = new Date();
+
+  if (modeTestLocal()) {
+    journaliser(
+      "activation_consommee_test_local",
+      ACTIVATION_CONFIG.spreadsheetId,
+      masquerCode(codePropre),
+    );
+    return construireActivation(
+      { ...ligneActivationDeTest(codePropre), utilise_le: horodatageSheet(maintenant), installation },
+      installation,
+      maintenant,
+    );
+  }
+
+  const { client } = await obtenirClientActivation();
+  const ligne = await chercherLigneActivation(client, codePropre);
+
+  if (estDejaUtilisee(ligne)) {
+    if (ligne.installation === installation) {
+      return construireActivation(
+        {
+          ...ligne,
+          utilise_le: ligne.utilise_le || horodatageSheet(maintenant),
+          installation,
+        },
+        installation,
+        maintenant,
+      );
+    }
+    throw new ActivationErreur(
+      "code_deja_utilise",
+      "Ce code d'activation a déjà été utilisé sur un autre poste.",
+      409,
+    );
+  }
+
+  const sheetId = await obtenirOnglet(
+    client,
+    ACTIVATION_CONFIG.spreadsheetId,
+    ACTIVATION_CONFIG.sheetName,
+  );
+  const dateUtilisation = horodatageSheet(maintenant);
+
+  await client.request({
+    url: `${urlOnglet(ACTIVATION_CONFIG.spreadsheetId, ACTIVATION_CONFIG.sheetName)}!F${ligne.numero}:G${ligne.numero}`,
+    method: "PUT",
+    params: { valueInputOption: "USER_ENTERED" },
+    data: { values: [[dateUtilisation, installation]] },
+  });
+
+  await client.request({
+    url: `${urlClasseur(ACTIVATION_CONFIG.spreadsheetId)}:batchUpdate`,
+    method: "POST",
+    data: {
+      requests: [
+        {
+          repeatCell: {
+            range: {
+              sheetId,
+              startRowIndex: ligne.numero - 1,
+              endRowIndex: ligne.numero,
+              startColumnIndex: 0,
+              endColumnIndex: ACTIVATION_CONFIG.colonnes.length,
+            },
+            cell: { userEnteredFormat: { backgroundColor: COULEUR_CODE_UTILISE } },
+            fields: "userEnteredFormat.backgroundColor",
+          },
+        },
+      ],
+    },
+  });
+
+  journaliser(
+    "activation_consommee",
+    ACTIVATION_CONFIG.spreadsheetId,
+    `${ligne.id || "?"} · ligne=${ligne.numero} · ${masquerCode(codePropre)}`,
+  );
+
+  return construireActivation(
+    { ...ligne, utilise_le: dateUtilisation, installation },
+    installation,
+    maintenant,
+  );
+}
+

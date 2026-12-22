@@ -3,6 +3,7 @@
 import { dechiffrerModele } from "./cleBiometrie";
 import { query, transaction, type EtapeTransaction } from "./db";
 import { verifierAntiTriche } from "./etatPoste";
+import { verifierOrdrePointage } from "./ordrePointage";
 import { estPhotoValide } from "./photo";
 
 export type TypePointage = "arrivee" | "pause" | "reprise" | "depart";
@@ -48,6 +49,60 @@ export interface ResultatPointage {
   ok: boolean;
   message: string;
   pointage?: PointageCree;
+}
+
+/**
+ * Pré-vérification (UX) : contrôle l'ordre avant une étape lourde (ex. capture photo badge).
+ * La vérification finale reste faite dans enregistrerPointage().
+ */
+export async function preVerifierPointage(
+  utilisateurId: string,
+  type: TypePointage,
+): Promise<string | null> {
+  if (!utilisateurId || !LIBELLES_POINTAGE[type]) return "Pointage invalide.";
+  const employes = await query<{
+    nom: string;
+    prenom: string;
+    poste_libelle: string | null;
+    poste_mode: string | null;
+  }>(
+    `SELECT u.nom, u.prenom, p.libelle AS poste_libelle, COALESCE(p.mode, 'standard') AS poste_mode
+       FROM utilisateurs u
+       LEFT JOIN postes p ON p.id = u.poste_id
+      WHERE u.id = ?
+      LIMIT 1`,
+    [utilisateurId],
+  );
+  const employe = employes[0];
+  if (!employe) return "Employé introuvable.";
+  const modeFlexible = employe.poste_mode === "flexible";
+  const nomComplet = `${employe.prenom} ${employe.nom}`.trim();
+  if (modeFlexible && (type === "pause" || type === "reprise")) {
+    return `${nomComplet} ne peut pas enregistrer de ${LIBELLES_POINTAGE[type].toLowerCase()} : son poste « ${employe.poste_libelle?.trim() || "flexible"} » est flexible (arrivée et départ uniquement).`;
+  }
+  const maintenant = new Date().toISOString();
+  const jour = await query<{ type: string }>(
+    `SELECT type FROM pointages
+      WHERE utilisateur_id = ?
+        AND date(detected_at, 'localtime') = date(?, 'localtime')
+      ORDER BY detected_at ASC, rowid ASC`,
+    [utilisateurId, maintenant],
+  );
+  const erreurOrdre = verifierOrdrePointage(modeFlexible, jour.map(ligne => ligne.type), type);
+  if (erreurOrdre) return erreurOrdre;
+  if (!modeFlexible) {
+    const doublons = await query<{ id: string }>(
+      `SELECT id FROM pointages
+        WHERE utilisateur_id = ? AND type = ?
+          AND date(detected_at, 'localtime') = date(?, 'localtime')
+        LIMIT 1`,
+      [utilisateurId, type, maintenant],
+    );
+    if (doublons.length) {
+      return `Vous avez déjà enregistré votre ${LIBELLES_POINTAGE[type].toLowerCase()} aujourd'hui.`;
+    }
+  }
+  return null;
 }
 
 /**
@@ -97,9 +152,10 @@ export async function enregistrerPointage(options: {
     actif: number;
     role: string;
     poste_libelle: string | null;
+    poste_mode: string | null;
   }>(
     `SELECT u.id, u.nom, u.prenom, u.matricule, u.actif, u.role,
-            p.libelle AS poste_libelle
+            p.libelle AS poste_libelle, p.mode AS poste_mode
        FROM utilisateurs u
        LEFT JOIN postes p ON p.id = u.poste_id
       WHERE u.id = ?`,
@@ -132,7 +188,7 @@ export async function enregistrerPointage(options: {
   }
 
   const messageIllisible =
-    "La biométrie enregistrée est illisible (clé locale perdue ou donnée corrompue) : réinitialisez la biométrie puis ré-enrôlez l'employé.";
+    "La biométrie enregistrée ne peut pas être lue sur ce poste. Demandez à l'administrateur de la réinitialiser puis de l'enregistrer à nouveau.";
 
   if (methode === "visage" && !visage) {
     return {
@@ -156,21 +212,54 @@ export async function enregistrerPointage(options: {
     return { ok: false, message: "Matricule manquant : contactez l'administrateur." };
   }
 
-  const maintenant = new Date().toISOString();
-
-  /* Un même type ne peut être enregistré qu'une fois par jour et par employé. */
-  const doublons = await query<{ id: string }>(
-    `SELECT id FROM pointages
-      WHERE utilisateur_id = ? AND type = ?
-        AND date(detected_at, 'localtime') = date(?, 'localtime')
-      LIMIT 1`,
-    [utilisateurId, type, maintenant],
-  );
-  if (doublons.length) {
+  /* Poste flexible (enseignant) : arrivée et départ uniquement, sans pause. */
+  const modeFlexible = employe.poste_mode === "flexible";
+  const nomComplet = `${employe.prenom} ${employe.nom}`.trim();
+  if (modeFlexible && (type === "pause" || type === "reprise")) {
     return {
       ok: false,
-      message: `Vous avez déjà enregistré votre ${LIBELLES_POINTAGE[type].toLowerCase()} aujourd'hui.`,
+      message:
+        `${nomComplet} ne peut pas enregistrer de ${LIBELLES_POINTAGE[type].toLowerCase()} : ` +
+        `son poste « ${employe.poste_libelle?.trim() || "flexible"} » est flexible ` +
+        "(arrivée et départ uniquement).",
     };
+  }
+
+  const maintenant = new Date().toISOString();
+
+  /* Contrôle d'ordre : la séquence de la journée doit être respectée
+     (arrivée → pause → reprise → départ). Les pointages rejetés par l'Admin
+     sont supprimés localement, ils ne bloquent donc pas la suite. */
+  const jour = await query<{ type: string }>(
+    `SELECT type FROM pointages
+      WHERE utilisateur_id = ?
+        AND date(detected_at, 'localtime') = date(?, 'localtime')
+      ORDER BY detected_at ASC, rowid ASC`,
+    [utilisateurId, maintenant],
+  );
+  const erreurOrdre = verifierOrdrePointage(
+    modeFlexible,
+    jour.map(ligne => ligne.type),
+    type,
+  );
+  if (erreurOrdre) return { ok: false, message: erreurOrdre };
+
+  /* Un poste standard n'accepte qu'un pointage par type et par jour. Un poste
+     flexible autorise plusieurs arrivées et départs dans la même journée. */
+  if (!modeFlexible) {
+    const doublons = await query<{ id: string }>(
+      `SELECT id FROM pointages
+        WHERE utilisateur_id = ? AND type = ?
+          AND date(detected_at, 'localtime') = date(?, 'localtime')
+        LIMIT 1`,
+      [utilisateurId, type, maintenant],
+    );
+    if (doublons.length) {
+      return {
+        ok: false,
+        message: `Vous avez déjà enregistré votre ${LIBELLES_POINTAGE[type].toLowerCase()} aujourd'hui.`,
+      };
+    }
   }
 
   const id = globalThis.crypto.randomUUID();
@@ -180,35 +269,56 @@ export async function enregistrerPointage(options: {
     employe.poste_libelle?.trim() || "SANS-POSTE",
   ].join(" — ");
 
+  const insertion: EtapeTransaction = modeFlexible
+    ? {
+        sql: `INSERT INTO pointages
+                (id, utilisateur_id, type, detected_at, methode, identite,
+                 date_max_vue, statut_sync, statut_validation, photo_capture, cree_le)
+              VALUES (?, ?, ?, ?, ?, ?, ?, 'en_attente', ?, ?, ?)`,
+        bind: [
+          id,
+          utilisateurId,
+          type,
+          maintenant,
+          methode,
+          identite,
+          antiTriche.date_max_vue,
+          statutValidation,
+          photoCapture ?? null,
+          maintenant,
+        ],
+      }
+    : {
+        /* Insertion conditionnelle : même en cas d'appel concurrent, un seul
+           pointage du même type peut être créé pour la journée. */
+        sql: `INSERT INTO pointages
+                (id, utilisateur_id, type, detected_at, methode, identite,
+                 date_max_vue, statut_sync, statut_validation, photo_capture, cree_le)
+              SELECT ?, ?, ?, ?, ?, ?, ?, 'en_attente', ?, ?, ?
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM pointages
+                  WHERE utilisateur_id = ? AND type = ?
+                    AND date(detected_at, 'localtime') = date(?, 'localtime')
+               )`,
+        bind: [
+          id,
+          utilisateurId,
+          type,
+          maintenant,
+          methode,
+          identite,
+          antiTriche.date_max_vue,
+          statutValidation,
+          photoCapture ?? null,
+          maintenant,
+          utilisateurId,
+          type,
+          maintenant,
+        ],
+      };
+
   const etapes: EtapeTransaction[] = [
-    {
-      /* Insertion conditionnelle : même en cas d'appel concurrent, un seul
-         pointage du même type peut être créé pour la journée. */
-      sql: `INSERT INTO pointages
-              (id, utilisateur_id, type, detected_at, methode, identite,
-               date_max_vue, statut_sync, statut_validation, photo_capture, cree_le)
-            SELECT ?, ?, ?, ?, ?, ?, ?, 'en_attente', ?, ?, ?
-             WHERE NOT EXISTS (
-               SELECT 1 FROM pointages
-                WHERE utilisateur_id = ? AND type = ?
-                  AND date(detected_at, 'localtime') = date(?, 'localtime')
-             )`,
-      bind: [
-        id,
-        utilisateurId,
-        type,
-        maintenant,
-        methode,
-        identite,
-        antiTriche.date_max_vue,
-        statutValidation,
-        photoCapture ?? null,
-        maintenant,
-        utilisateurId,
-        type,
-        maintenant,
-      ],
-    },
+    insertion,
     {
       sql: `INSERT INTO sync_queue (pointage_id, tentatives, dernier_erreur)
             SELECT ?, 0, ''
@@ -250,7 +360,9 @@ export async function enregistrerPointage(options: {
   if (!creation.length) {
     return {
       ok: false,
-      message: `Vous avez déjà enregistré votre ${LIBELLES_POINTAGE[type].toLowerCase()} aujourd'hui.`,
+      message: modeFlexible
+        ? "Le pointage n'a pas pu être enregistré localement. Réessayez."
+        : `Vous avez déjà enregistré votre ${LIBELLES_POINTAGE[type].toLowerCase()} aujourd'hui.`,
     };
   }
 

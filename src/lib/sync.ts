@@ -27,6 +27,7 @@ export interface LigneFile {
   prenom: string;
   nom: string;
   poste_libelle: string | null;
+  poste_mode: "standard" | "flexible";
   heure_arrivee: string | null;
 }
 
@@ -78,9 +79,7 @@ interface ResultatValidations {
 }
 
 let synchronisationEnCours: Promise<ResultatSync> | null = null;
-const MESSAGE_MODE_TEST =
-  "Mode test local actif : aucune ligne n'est écrite dans Google Sheets. " +
-  "Installez la clé du compte de service et désactivez RHCL_SHEETS_TEST.";
+const MESSAGE_MODE_TEST = "Mode test actif : les pointages ne sont pas envoyés vers Google Sheets sur ce poste.";
 
 function backoff(tentatives: number): string {
   const secondes = Math.min(3600, 2 ** Math.min(tentatives + 1, 12));
@@ -110,6 +109,8 @@ function minutesHoraire(valeur: string): number {
 /** Retard réel d'une arrivée, calculé avec l'horaire du poste (07:30 par défaut). */
 export function retardArrivee(pointage: LigneFile): number {
   if (pointage.type !== "arrivee") return 0;
+  /* Un poste flexible n'a pas d'horaire fixe : aucune arrivée n'est en retard. */
+  if (pointage.poste_mode === "flexible") return 0;
   const date = new Date(pointage.detected_at);
   const constate = date.getHours() * 60 + date.getMinutes();
   return Math.max(0, constate - minutesHoraire(pointage.heure_arrivee || "07:30"));
@@ -121,7 +122,8 @@ export async function lireFileAttente(limite = 50): Promise<LigneFile[]> {
     `SELECT pt.id, pt.detected_at, pt.type, pt.methode, pt.identite, pt.statut_sync,
             pt.statut_validation, pt.date_max_vue,
             sq.tentatives, sq.dernier_erreur, sq.prochaine_tentative,
-            u.matricule, u.prenom, u.nom, p.libelle AS poste_libelle, p.heure_arrivee
+            u.matricule, u.prenom, u.nom, p.libelle AS poste_libelle,
+            COALESCE(p.mode, 'standard') AS poste_mode, p.heure_arrivee
        FROM sync_queue sq
        JOIN pointages pt ON pt.id = sq.pointage_id
        JOIN utilisateurs u ON u.id = pt.utilisateur_id
@@ -305,13 +307,14 @@ async function rejouerValidations(): Promise<ResultatValidations> {
 }
 
 async function executerSync(tailleLot: number, declencheur: string): Promise<ResultatSync> {
-  const configurations = await query<{ spreadsheet_id: string; sheet_name: string }>(
-    "SELECT spreadsheet_id, sheet_name FROM configuration LIMIT 1",
+  const configurations = await query<{ spreadsheet_id: string; sheet_name: string; site: string }>(
+    "SELECT spreadsheet_id, sheet_name, site FROM configuration LIMIT 1",
   );
   const configuration = configurations[0];
   if (!configuration) {
     return { ok: false, message: "Poste non configuré : synchronisation impossible.", envoyes: 0, deja_synchronises: 0 };
   }
+  const site = String(configuration.site || "").trim();
 
   const file = await lireFileAttente(tailleLot);
   const maintenant = new Date().toISOString();
@@ -354,10 +357,10 @@ async function executerSync(tailleLot: number, declencheur: string): Promise<Res
         deja_synchronises: 0,
         heure_serveur: heureServeur,
       };
-    } catch (erreur) {
+    } catch {
       return {
         ok: false,
-        message: `Connexion au Google Sheet impossible : ${erreur instanceof Error ? erreur.message : String(erreur)}`,
+        message: "Connexion au Google Sheet impossible pour le moment. Vérifiez la connexion internet puis réessayez.",
         envoyes: 0,
         deja_synchronises: 0,
       };
@@ -385,6 +388,8 @@ async function executerSync(tailleLot: number, declencheur: string): Promise<Res
           matricule: String(pointage.matricule || ""),
           employe: `${pointage.prenom || ""} ${pointage.nom || ""}`.trim(),
           poste: String(pointage.poste_libelle || ""),
+          site,
+          poste_mode: pointage.poste_mode === "flexible" ? "flexible" : "standard",
           retard_minutes: retardArrivee(pointage),
           date_max_vue: pointage.date_max_vue,
         })),
@@ -409,7 +414,7 @@ async function executerSync(tailleLot: number, declencheur: string): Promise<Res
     await marquerEchec(file, detail);
     return {
       ok: false,
-      message: `Synchronisation refusée : ${detail}. Les pointages restent en file locale.`,
+      message: "La synchronisation n'a pas abouti. Les pointages restent enregistrés sur ce poste et seront renvoyés automatiquement.",
       envoyes: 0,
       deja_synchronises: 0,
     };
@@ -447,12 +452,10 @@ async function executerSync(tailleLot: number, declencheur: string): Promise<Res
 
   try {
     await transaction(etapes);
-  } catch (erreur) {
+  } catch {
     return {
       ok: false,
-      message: `Écriture Sheets réussie mais validation locale impossible : ${
-        erreur instanceof Error ? erreur.message : String(erreur)
-      }`,
+      message: "Les pointages ont été envoyés, mais la confirmation locale a échoué. Réessayez la synchronisation.",
       envoyes: 0,
       deja_synchronises: 0,
     };

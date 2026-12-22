@@ -30,12 +30,15 @@ import {
   COLONNES_SYNTHESE,
   compteServiceParDefaut,
   compteServicePour,
+  consommerActivation,
   ecrireLignes,
   modeTestLocal,
   sansFormule,
   testerClasseur,
   traiterValidation,
+  verifierActivation,
 } from "./sheets.js";
+import { ActivationErreur } from "./activation-core.js";
 
 const PORT = Number(process.env.PORT || 8787);
 const EN_TETE_JETON = "x-rhconnect-installation";
@@ -162,11 +165,13 @@ app.post("/api/sheets/test", antiForceBrute, async (requete, reponse) => {
 
   try {
     const resultat = await testerClasseur(parametres);
-    configurerInstallation(jeton, {
-      ...parametres,
-      /* Sans écriture réelle, on ne peut pas dater une connexion Google. */
-      prouverConnexion: !modeTestLocal(),
-    });
+    if (requete.body?.enregistrer !== false) {
+      configurerInstallation(jeton, {
+        ...parametres,
+        /* Sans écriture réelle, on ne peut pas dater une connexion Google. */
+        prouverConnexion: !modeTestLocal(),
+      });
+    }
     reponse.json(resultat);
   } catch (erreur) {
     journaliser("sheets_test_echec", parametres.spreadsheetId, String(erreur.message || erreur));
@@ -224,6 +229,7 @@ app.post("/api/pointages", antiForceBrute, async (requete, reponse) => {
     const heureLocale = /^\d{2}:\d{2}$/.test(String(pointage?.heure_locale || ""))
       ? pointage.heure_locale
       : horodatage.slice(11, 16);
+    const posteMode = pointage?.poste_mode === "flexible" ? "flexible" : "standard";
     const retard = Number(pointage?.retard_minutes);
     if (
       (pointage?.matricule !== undefined &&
@@ -232,7 +238,10 @@ app.post("/api/pointages", antiForceBrute, async (requete, reponse) => {
         (typeof pointage.employe !== "string" || pointage.employe.length > 200)) ||
       (pointage?.poste !== undefined &&
         (typeof pointage.poste !== "string" || pointage.poste.length > 120)) ||
+      (pointage?.site !== undefined &&
+        (typeof pointage.site !== "string" || pointage.site.length > 120)) ||
       (pointage?.retard_minutes !== undefined &&
+        posteMode !== "flexible" &&
         (!Number.isFinite(retard) || retard < 0 || retard > 1440))
     ) {
       reponse.status(400).json({ erreur: "pointage_invalide" });
@@ -269,7 +278,9 @@ app.post("/api/pointages", antiForceBrute, async (requete, reponse) => {
         matricule: String(pointage.matricule || ""),
         employe: String(pointage.employe || ""),
         poste: String(pointage.poste || ""),
-        retard_minutes: Number.isFinite(retard) ? retard : 0,
+        site: String(pointage.site || "").slice(0, 120),
+        poste_mode: posteMode,
+        retard_minutes: posteMode === "flexible" ? 0 : Number.isFinite(retard) ? retard : 0,
         statut_validation: ["a_valider", "valide", "rejete"].includes(
           String(pointage.statut_validation || ""),
         )
@@ -324,6 +335,11 @@ app.post("/api/pointages", antiForceBrute, async (requete, reponse) => {
         pointage.statut,
         pointage.id,
         maintenant,
+        sansFormule(pointage.site || ""),
+        pointage.poste_mode === "flexible" ? "flexible" : "standard",
+        pointage.statut_validation === "a_valider" ? "a_valider" : "",
+        String(pointage.date_local || ""),
+        String(pointage.heure_locale || ""),
       ]);
       const resultat = await ecrireLignes({
         spreadsheetId: installation.spreadsheet_id,
@@ -436,6 +452,7 @@ app.post("/api/pointages/valider", antiForceBrute, async (requete, reponse) => {
     ? pointage.heure_locale
     : horodatage.slice(11, 16);
   const retard = Number(pointage.retard_minutes);
+  const posteMode = pointage.poste_mode === "flexible" ? "flexible" : "standard";
   const propre = {
     id: pointage.id,
     horodatage,
@@ -450,7 +467,14 @@ app.post("/api/pointages/valider", antiForceBrute, async (requete, reponse) => {
     matricule: String(pointage.matricule || "").slice(0, 80),
     employe: String(pointage.employe || "").slice(0, 200),
     poste: String(pointage.poste || "").slice(0, 120),
-    retard_minutes: Number.isFinite(retard) && retard >= 0 && retard <= 1440 ? retard : 0,
+    site: String(pointage.site || "").slice(0, 120),
+    poste_mode: posteMode,
+    retard_minutes:
+      posteMode === "flexible"
+        ? 0
+        : Number.isFinite(retard) && retard >= 0 && retard <= 1440
+          ? retard
+          : 0,
   };
 
   try {
@@ -489,7 +513,7 @@ app.post("/api/pointages/valider", antiForceBrute, async (requete, reponse) => {
   }
 });
 
-/** Export des lignes A:H de l'installation appelante uniquement. */
+/** Export des lignes A:I de l'installation appelante uniquement. */
 app.get("/api/client/export", antiForceBrute, (requete, reponse) => {
   const installation = installationDepuisRequete(requete, reponse);
   if (!installation) return;
@@ -506,6 +530,62 @@ app.get("/api/client/export", antiForceBrute, (requete, reponse) => {
     lignes,
     genere_le: new Date().toISOString(),
   });
+});
+
+/* ------------------------------------------------------------------ */
+/* Codes d'activation                                                  */
+/* ------------------------------------------------------------------ */
+
+/** Identifiant court et stable du poste, dérivé du jeton d'installation. */
+function identifiantInstallation(requete, reponse) {
+  const jeton = String(requete.get(EN_TETE_JETON) || "").trim();
+  if (!jetonValide(jeton)) {
+    reponse.status(400).json({ erreur: "jeton_installation_invalide" });
+    return null;
+  }
+  return hashJeton(jeton).slice(0, 16);
+}
+
+function repondreErreurActivation(reponse, erreur) {
+  if (erreur instanceof ActivationErreur) {
+    reponse.status(erreur.status).json({ erreur: erreur.code, detail: erreur.message });
+    return;
+  }
+  journaliser("activation_echec", "", String(erreur.message || erreur));
+  reponse.status(502).json({
+    erreur: "activation_indisponible",
+    detail: "Vérification du code d'activation momentanément impossible. Réessayez.",
+  });
+}
+
+/** Vérifie un code d'activation sans le consommer (étape 1 du wizard). */
+app.post("/api/activation/verifier", antiForceBrute, async (requete, reponse) => {
+  const installation = identifiantInstallation(requete, reponse);
+  if (!installation) return;
+  try {
+    const activation = await verifierActivation({
+      code: requete.body?.code,
+      installation,
+    });
+    reponse.json({ ok: true, activation });
+  } catch (erreur) {
+    repondreErreurActivation(reponse, erreur);
+  }
+});
+
+/** Consomme un code APRÈS une installation locale réussie. */
+app.post("/api/activation/consommer", antiForceBrute, async (requete, reponse) => {
+  const installation = identifiantInstallation(requete, reponse);
+  if (!installation) return;
+  try {
+    const activation = await consommerActivation({
+      code: requete.body?.code,
+      installation,
+    });
+    reponse.json({ ok: true, activation });
+  } catch (erreur) {
+    repondreErreurActivation(reponse, erreur);
+  }
 });
 
 app.use((erreur, _requete, reponse, _suivant) => {

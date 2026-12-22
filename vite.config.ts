@@ -1,10 +1,20 @@
-import { readdirSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { defineConfig, type Plugin, type PreviewServer, type ViteDevServer } from "vite";
 import react from "@vitejs/plugin-react";
 import svgr from "vite-plugin-svgr";
 
 // https://vite.dev/config/
+const PAQUET = JSON.parse(
+  readFileSync(new URL("./package.json", import.meta.url), "utf8"),
+) as { version: string };
+const VERSION_APP = PAQUET.version;
+const MAINTENANT = new Date();
+const DATE_BUILD = `${String(MAINTENANT.getDate()).padStart(2, "0")}/${String(
+  MAINTENANT.getMonth() + 1,
+).padStart(2, "0")}/${MAINTENANT.getFullYear()}`;
+/** Identifiant unique de build : version + horodatage à la seconde. */
+const ID_BUILD = `${VERSION_APP}-${MAINTENANT.toISOString().replace(/[-:]/g, "").slice(0, 15).replace("T", "")}`;
 const EN_TETES_OPFS = {
   "Cross-Origin-Opener-Policy": "same-origin",
   "Cross-Origin-Embedder-Policy": "require-corp",
@@ -32,6 +42,38 @@ function sansRevalidation(): Plugin {
     name: "rhcl-worker-sans-revalidation",
     configureServer: appliquer,
     configurePreviewServer: appliquer,
+  };
+}
+
+/**
+ * Prépare `dist/version.json` et personnalise `dist/sw.js` après le build :
+ * - `version.json` sert au bouton « Mettre à jour » (le service worker le sert
+ *   toujours depuis le réseau, jamais depuis son cache) ;
+ * - le nom du cache du service worker reçoit l'identifiant unique de build :
+ *   chaque livraison dispose ainsi de son propre cache, sans incrément manuel.
+ */
+function fichierVersion(): Plugin {
+  let dossier = "";
+  return {
+    name: "rhcl-version",
+    apply: "build",
+    configResolved(configuration) {
+      dossier = resolve(configuration.root, configuration.build.outDir);
+    },
+    closeBundle() {
+      writeFileSync(
+        join(dossier, "version.json"),
+        `${JSON.stringify({ version: VERSION_APP, buildDate: DATE_BUILD }, null, 2)}\n`,
+      );
+
+      const cheminServiceWorker = join(dossier, "sw.js");
+      const source = readFileSync(cheminServiceWorker, "utf8");
+      const personnalise = source.replaceAll("__RHCL_CACHE__", ID_BUILD);
+      if (personnalise.includes("__RHCL_CACHE__")) {
+        throw new Error("Le marqueur __RHCL_CACHE__ du service worker n'a pas été remplacé.");
+      }
+      writeFileSync(cheminServiceWorker, personnalise);
+    },
   };
 }
 
@@ -76,6 +118,10 @@ function manifestePrecache(): Plugin {
 }
 
 export default defineConfig({
+  define: {
+    __VERSION_APP__: JSON.stringify(VERSION_APP),
+    __DATE_BUILD__: JSON.stringify(DATE_BUILD),
+  },
   // En-têtes requis par SQLite WASM + OPFS SAHPool (SharedArrayBuffer).
   server: {
     headers: EN_TETES_OPFS,
@@ -97,6 +143,7 @@ export default defineConfig({
   },
   plugins: [
     sansRevalidation(),
+    fichierVersion(),
     manifestePrecache(),
     react(),
     svgr({
